@@ -1,218 +1,1210 @@
 #!/usr/bin/env python3
-import sys, os, subprocess, tempfile
+
+"""
+MKV Splitter - Textual version
+
+Select chapter boundaries from an MKV file and split the video with mkvmerge.
+
+Requirements:
+    - Python 3.12+
+    - textual
+    - textual-image
+    - textual-fspicker
+    - ffmpeg
+    - ffprobe
+    - mkvextract
+    - mkvmerge
+
+Usage:
+    python mkv_splitter.py /path/to/video.mkv
+
+If no video is supplied on the command line, a Textual file picker
+will be displayed.
+"""
+
+import asyncio
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
-from PySide6.QtWidgets import (
-    QApplication, QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
-    QScrollArea, QFileDialog, QMessageBox, QSizePolicy
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.containers import Vertical, VerticalScroll, Grid, Container
+from textual.widgets import (
+    Button,
+    Footer,
+    Header,
+    Label,
+    Static,
 )
-from PySide6.QtGui import QPixmap, QFont
-from PySide6.QtCore import Qt, Signal, QProcess
-from functools import partial
 
-# -------------------------------
-# Clickable thumbnail label
-# -------------------------------
-class ClickableLabel(QLabel):
-    clicked = Signal()
-    def mousePressEvent(self, event):
-        self.clicked.emit()
+from textual_image.widget import AutoImage
+from textual.message import Message
+from textual_fspicker import FileOpen
 
-# -------------------------------
-# Chapter Thumbnail Widget
-# -------------------------------
-class ChapterThumbnail(QWidget):
-    def __init__(self, chap_num, timestamp, image_path):
+CONFIG_DIR = Path.home() / ".config" / "mkv_episode_splitter"
+LAST_FILE = CONFIG_DIR / "last_file.conf"
+# create directory if it doesn't exist
+CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+class ChapterSelected(Message):
+    """Sent when the user clicks a chapter thumbnail."""
+
+    def __init__(self, chap_num: int) -> None:
         super().__init__()
         self.chap_num = chap_num
-        self.timestamp = timestamp
-        self.selected = False  # split before this chapter
-        layout = QVBoxLayout()
-        layout.setAlignment(Qt.AlignCenter)
 
-        self.label = ClickableLabel()
-        if os.path.exists(image_path):
-            pixmap = QPixmap(image_path)
-            self.label.setPixmap(pixmap.scaledToWidth(160, Qt.SmoothTransformation))
-        else:
-            self.label.setText("No Thumbnail")
-            self.label.setAlignment(Qt.AlignCenter)
-            self.label.setFixedHeight(100)
+# ---------------------------------------------------------------------------
+# Chapter thumbnail widget
+# ---------------------------------------------------------------------------
 
-        self.text_label = QLabel(f"Chapter {chap_num} – {timestamp}")
-        self.text_label.setAlignment(Qt.AlignCenter)
+class ChapterThumbnail(Static):
+    """
+    Displays a single chapter thumbnail.
 
-        layout.addWidget(self.label)
-        layout.addWidget(self.text_label)
-        self.setLayout(layout)
-        self.update_style()
+    Clicking the widget toggles whether mkvmerge should split
+    immediately before this chapter.
+    """
 
-    def toggle_selected(self):
-        self.selected = not self.selected
-        self.update_style()
+    DEFAULT_CSS = """
+    ChapterThumbnail {
+        layout: vertical;
+        width: auto;
+        height: auto;
+        min-height: 12;
+        border: solid $primary 40%;
+        padding: 1;
+        margin: 1;
+        background: $surface;
+        align: center middle;
+    }
 
-    def update_style(self):
-        if self.selected:
-            self.setStyleSheet("border: 2px solid red; background-color: #ffdede;")
-        else:
-            self.setStyleSheet("border: 1px solid gray; background-color: none;")
+    ChapterThumbnail:hover {
+        border: solid $accent;
+        background: $boost;
+    }
 
-# -------------------------------
-# Main GUI
-# -------------------------------
-class MKVSplitter(QWidget):
-    def __init__(self, video_path):
+    ChapterThumbnail.selected {
+        border: solid $error;
+        background: $error 20%;
+    }
+
+    ChapterThumbnail.disabled {
+        border: solid $panel;
+        color: $text-muted;
+        background: $surface 50%;
+    }
+
+    ChapterThumbnail .thumbnail {
+        width: 100%;
+        height: 4;
+        content-align: center middle;
+    }
+
+    ChapterThumbnail .chapter-label {
+        width: 100%;
+        height: auto;
+        min-height: 3;             /* gives the text room so it isn’t cropped */
+        content-align: center middle;
+        text-align: center;
+        padding: 0 1;
+        text-wrap: wrap;           /* allow wrapping if timestamp is long */
+    }
+    """
+
+    def __init__(
+        self,
+        chap_num: int,
+        timestamp: str,
+        image_path: Path,
+    ) -> None:
         super().__init__()
-        self.video_path = video_path
-        self.temp_dir = tempfile.mkdtemp(prefix="mkv_split_")
-        self.thumb_dir = os.path.join(self.temp_dir, "thumbs")
-        self.chapter_file = os.path.join(self.temp_dir, "chapters.txt")
 
-        # Extract chapters
-        self.extract_chapters()
-        # Parse chapters
-        self.chapters = self.parse_chapters()
-        # Generate thumbnails
-        self.generate_thumbnails()
+        self.chap_num = chap_num
+        self.timestamp = timestamp
+        self.image_path = image_path
+        self.selected = False
 
-        self.init_ui()
+    def compose(self) -> ComposeResult:
+        if self.image_path.exists():
+            yield AutoImage(
+                self.image_path,
+                classes="thumbnail",
+            )
+        else:
+            yield Static(
+                "No Thumbnail",
+                classes="thumbnail",
+            )
 
-    # -------------------------------
-    def extract_chapters(self):
-        subprocess.run(
-            ["mkvextract", "chapters", self.video_path, "-s"],
-            stdout=open(self.chapter_file, "w")
+        yield Label(
+            f"{self.chap_num}) {self.timestamp}",
+            classes="chapter-label",
         )
 
-    def parse_chapters(self):
-        chapters = []
-        with open(self.chapter_file, "r") as f:
-            for line in f:
-                if line.startswith("CHAPTER") and "=" in line and "NAME" not in line:
-                    chap_num = int(line[7:9])
-                    start_time = line.strip().split("=")[1]
-                    chapters.append((chap_num, start_time))
-        return chapters
+    def on_mount(self) -> None:
+        if self.chap_num == 1:
+            self.add_class("disabled")
 
-    def generate_thumbnails(self):
-        os.makedirs(self.thumb_dir, exist_ok=True)
-        for i, (chap_num, start_time) in enumerate(self.chapters):
-            if i + 1 < len(self.chapters):
-                end_time = self.chapters[i + 1][1]
-            else:
-                end_time = start_time
-            h, m, s = map(float, start_time.split(":"))
-            start_sec = h*3600 + m*60 + s
-            h, m, s = map(float, end_time.split(":"))
-            end_sec = h*3600 + m*60 + s
-            midpoint = start_sec + (end_sec - start_sec)/2
-            out_file = os.path.join(self.thumb_dir, f"Chapter_{chap_num:02}.jpg")
-            if not os.path.exists(out_file):
-                subprocess.run([
-                    "ffmpeg", "-y", "-ss", str(midpoint), "-i", self.video_path,
-                    "-frames:v", "1", out_file
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    # -------------------------------
-    def init_ui(self):
-        self.setWindowTitle("MKV Splitter – Select Chapters to Split Before")
-        layout = QVBoxLayout()
-
-        instr_label = QLabel(
-            "Instructions:\n"
-            "- Click a chapter thumbnail to toggle splitting before this chapter.\n"
-            "- Chapter 1 (0s) is ignored automatically.\n"
-            "- Selected chapters are highlighted in red.\n"
-            "- Click 'Split MKV' to perform the split."
-        )
-        instr_label.setWordWrap(True)
-        instr_label.setFont(QFont("Arial", 10, QFont.Bold))
-        layout.addWidget(instr_label)
-
-        # Scrollable thumbnails
-        self.scroll_area = QScrollArea()
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout()
-        self.thumb_widgets = {}
-
-        for chap_num, ts in self.chapters:
-            thumb_path = os.path.join(self.thumb_dir, f"Chapter_{chap_num:02}.jpg")
-            chap_widget = ChapterThumbnail(chap_num, ts, thumb_path)
-            if chap_num != 1:  # chapter 1 cannot be split
-                chap_widget.label.clicked.connect(partial(self.toggle_chapter, chap_widget))
-            scroll_layout.addWidget(chap_widget)
-            self.thumb_widgets[chap_num] = chap_widget
-
-        scroll_widget.setLayout(scroll_layout)
-        self.scroll_area.setWidget(scroll_widget)
-        self.scroll_area.setWidgetResizable(True)
-        self.scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        layout.addWidget(self.scroll_area)
-
-        # Split button
-        self.btn_split = QPushButton("Split MKV")
-        self.btn_split.clicked.connect(self.split_mkv)
-
-        # Split button always at bottom
-        btn_layout = QHBoxLayout()
-        btn_layout.addStretch()
-        btn_layout.addWidget(self.btn_split)
-        btn_layout.addStretch()
-        layout.addLayout(btn_layout)
-
-        self.setLayout(layout)
-        self.resize(800, 700)
-
-    # -------------------------------
-    def toggle_chapter(self, chap_widget):
-        chap_widget.toggle_selected()
-
-    # -------------------------------
-    def split_mkv(self):
-        selected_chaps = [
-            str(chap_num)
-            for chap_num, widget in self.thumb_widgets.items()
-            if widget.selected
-        ]
-
-        if not selected_chaps:
-            QMessageBox.warning(self, "Error", "No chapters selected for splitting!")
+    def on_click(self) -> None:
+        if self.chap_num == 1:
             return
 
-        video = Path(self.video_path)
+        self.selected = not self.selected
+        self.set_class(self.selected, "selected")
 
-        # Output alongside the source video
-        out_file = video.parent / f"{video.stem}-%03d.mkv"
 
-        self.btn_split.setEnabled(False)
-        self.btn_split.setText("Splitting...")
-
-        self.process = QProcess(self)
-        self.process.finished.connect(
-            partial(self.split_finished, str(out_file))
+        # Tell the main application that this is the chapter
+        # the user most recently clicked.
+        self.post_message(
+            ChapterSelected(self.chap_num)
         )
 
-        self.process.start(
+# ---------------------------------------------------------------------------
+# Main application
+# ---------------------------------------------------------------------------
+
+class MKVSplitterApp(App[None]):
+    """
+    Main Textual application.
+    """
+
+    TITLE = "MKV Splitter"
+
+    CSS = """
+    Screen {
+        layout: vertical;
+    }
+
+    #instructions {
+        height: auto;
+        padding: 1 2;
+        border: solid $panel;
+        margin: 1;
+    }
+
+    #video-name {
+        height: 1;
+        padding: 0 2;
+        color: $text-muted;
+    }
+
+    #chapters {
+        height: 1fr;
+        width: 100%;
+        border: solid $panel;
+        margin: 0 1;
+        overflow-y: auto;
+    }
+
+    #chapter-grid {
+        width: 100%;
+        height: auto;
+
+        grid-size: 4;
+        grid-gutter: 1;
+
+        padding: 1;
+
+        align: center top;
+    }
+
+    #bottom-bar {
+        height: 4;
+        dock: bottom;
+        layout: horizontal;
+        align: center middle;
+        padding: 0 2;
+        border-top: solid $panel;
+    }
+
+    #status {
+        width: 1fr;
+        height: 1;
+        content-align: left middle;
+    }
+
+    #split-button {
+        width: 20;
+    }
+
+    #preview-button {
+        width: 15;
+        margin-right: 1;
+    }
+
+    #select-file-button {
+        width: 20;
+        margin-right: 1;
+    }
+
+    Button {
+        min-width: 15;
+    }
+    """
+
+    BINDINGS = [
+        ("q", "quit", "Quit"),
+        ("s", "split", "Split"),
+        ("p", "preview", "Preview"),
+        ("o", "open_file", "Open MKV"),
+    ]
+
+    def __init__(self, video_path: str | Path | None = None) -> None:
+        super().__init__()
+
+        # The video path may come from the command line or the file picker.
+        self.video_path: Path | None = (
+            Path(video_path).resolve()
+            if video_path
+            else None
+        )
+
+        # Temporary working directory.
+        self.temp_dir: Path | None = None
+
+        # Generated files.
+        self.thumb_dir: Path | None = None
+        self.chapter_file: Path | None = None
+
+        # Parsed chapters.
+        self.chapters: list[tuple[int, str]] = []
+
+        # Video duration in seconds.
+        self.video_duration: float = 0.0
+
+        # Prevent multiple split operations.
+        self.is_splitting = False
+
+        self.preview_chapter_num: int | None = None
+
+    def on_chapter_selected(
+        self,
+        message: ChapterSelected,
+    ) -> None:
+        """
+        Remember the chapter that was most recently clicked.
+        """
+
+        self.preview_chapter_num = message.chap_num
+
+        # Update the buttons.
+        self.update_split_button()
+    # -----------------------------------------------------------------------
+    # UI
+    # -----------------------------------------------------------------------
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+
+        yield Static(
+            "Instructions:\n"
+            "• Click a chapter thumbnail to toggle splitting before that chapter.\n"
+            "• Chapter 1 (0s) cannot be selected.\n"
+            "• Selected chapters are highlighted in red.\n"
+            "• Press Split MKV when you are ready.",
+            id="instructions",
+        )
+
+        yield Label(
+            "No video selected",
+            id="video-name",
+        )
+
+        # Scrollable chapter area.
+        with VerticalScroll(id="chapters"):
+            yield Grid(id="chapter-grid")
+
+        # Bottom controls.
+        with Container(id="bottom-bar"):
+            yield Label(
+                "Waiting for video...",
+                id="status",
+            )
+
+            yield Button(
+                "Open MKV",
+                id="select-file-button",
+            )
+
+            yield Button(
+                "Preview",
+                id="preview-button",
+                variant="default",
+                disabled=True,
+            )
+
+            yield Button(
+                "Split MKV",
+                id="split-button",
+                variant="primary",
+                disabled=True,
+            )
+
+        yield Footer()
+
+    # -----------------------------------------------------------------------
+    # Startup
+    # -----------------------------------------------------------------------
+
+    def on_mount(self) -> None:
+        """
+        Determine which MKV to open when the application starts.
+
+        Priority:
+
+        1. MKV supplied on the command line.
+        2. Previously opened MKV.
+        3. File picker if neither exists.
+        """
+
+        # Command-line argument takes priority.
+        if self.video_path:
+            self.start_processing()
+            return
+
+        # Otherwise try the previously opened file.
+        last_file = self.load_last_file()
+
+        if last_file:
+            self.video_path = last_file
+            self.start_processing()
+            return
+
+        # Nothing remembered, so show the file picker.
+        self.call_after_refresh(self.open_file)
+
+    # -----------------------------------------------------------------------
+    # File selection
+    # -----------------------------------------------------------------------
+
+    def load_last_file(self) -> Path | None:
+        """
+        Load the last MKV that was opened.
+
+        Returns None if there is no remembered file or if the remembered
+        file no longer exists.
+        """
+
+        if not LAST_FILE.exists():
+            return None
+
+        try:
+            path = Path(
+                LAST_FILE.read_text(
+                    encoding="utf-8"
+                ).strip()
+            )
+
+            if path.is_file() and path.suffix.lower() == ".mkv":
+                return path.resolve()
+
+        except (OSError, ValueError):
+            pass
+
+        return None
+
+    def save_last_file(self, path: Path) -> None:
+        """
+        Remember the selected MKV for the next application launch.
+        """
+
+        try:
+            CONFIG_DIR.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            LAST_FILE.write_text(
+                str(path.resolve()),
+                encoding="utf-8",
+            )
+
+        except OSError as exc:
+            # Remembering the file is convenient, but shouldn't prevent
+            # the application from working if the config directory can't
+            # be written.
+            self.update_status(
+                f"Warning: couldn't save last file: {exc}"
+            )
+    @work
+    async def open_file(self) -> None:
+        """
+        Open the Textual filesystem picker.
+
+        textual-fspicker provides the FileOpen dialog for this purpose.
+        """
+
+        selected = await self.push_screen_wait(
+            FileOpen()
+        )
+
+        if not selected:
+            return
+
+        selected_path = Path(selected)
+
+        # Only accept MKV files.
+        if selected_path.suffix.lower() != ".mkv":
+            self.update_status(
+                "Please select an MKV file."
+            )
+            return
+
+        self.video_path = selected_path.resolve()
+
+        # Remember this file for the next launch.
+        self.save_last_file(self.video_path)
+
+        self.start_processing()
+
+    # -----------------------------------------------------------------------
+    # Initial processing
+    # -----------------------------------------------------------------------
+
+    def start_processing(self) -> None:
+        """
+        Prepare the temporary directory and begin processing the MKV.
+        """
+
+        if not self.video_path:
+            return
+
+        if not self.video_path.exists():
+            self.update_status(
+                f"File not found: {self.video_path}"
+            )
+            return
+
+        # Check that the external tools we need are available.
+        required_tools = [
+            "mkvextract",
             "mkvmerge",
-            [
-                "-o",
-                str(out_file),
-                "--split",
-                f"chapters:{','.join(selected_chaps)}",
-                str(video),
-            ],
+            "ffmpeg",
+            "ffprobe",
+        ]
+
+        missing = [
+            tool
+            for tool in required_tools
+            if shutil.which(tool) is None
+        ]
+
+        if missing:
+            self.update_status(
+                "Missing tools: " + ", ".join(missing)
+            )
+            return
+
+        # Clean up references to the old chapter widgets.
+        self.query_one("#chapter-grid", Grid).remove_children()
+
+        # Create a new temporary directory for this video.
+        self.temp_dir = Path(
+            tempfile.mkdtemp(prefix="mkv_split_")
         )
 
-# -------------------------------
+        self.thumb_dir = self.temp_dir / "thumbs"
+        self.chapter_file = self.temp_dir / "chapters.txt"
+
+        self.thumb_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        self.query_one("#video-name", Label).update(
+            str(self.video_path)
+        )
+
+        self.query_one("#split-button", Button).disabled = True
+
+        # Run all of the expensive preparation work in the background.
+        self.prepare_video()
+
+    # -----------------------------------------------------------------------
+    # Video preparation worker
+    # -----------------------------------------------------------------------
+
+    @work(exclusive=True)
+    async def prepare_video(self) -> None:
+        """
+        Extract chapters, determine video duration, and generate thumbnails.
+
+        This runs in a Textual worker so the UI remains responsive.
+        """
+
+        if not self.video_path:
+            return
+
+        if not self.chapter_file or not self.thumb_dir:
+            return
+
+        try:
+            self.update_status(
+                "Extracting chapters..."
+            )
+
+            await self.extract_chapters()
+
+            self.chapters = self.parse_chapters()
+
+            if not self.chapters:
+                self.update_status(
+                    "No chapters found."
+                )
+                return
+
+            self.update_status(
+                "Reading video duration..."
+            )
+
+            self.video_duration = await self.get_video_duration()
+
+            self.update_status(
+                f"Generating thumbnails: 0/{len(self.chapters)}"
+            )
+
+            await self.generate_thumbnails()
+
+            self.populate_chapters()
+
+            self.update_status(
+                f"Ready - {len(self.chapters)} chapters"
+            )
+
+            self.query_one("#split-button", Button).disabled = True
+
+        except Exception as exc:
+            self.update_status(
+                f"Error: {exc}"
+            )
+
+    # -----------------------------------------------------------------------
+    # Extract chapters
+    # -----------------------------------------------------------------------
+
+    async def extract_chapters(self) -> None:
+        """
+        Extract the MKV chapter information using mkvextract.
+        """
+
+        if not self.video_path or not self.chapter_file:
+            return
+
+        process = await asyncio.create_subprocess_exec(
+            "mkvextract",
+            "chapters",
+            str(self.video_path),
+            "-s",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            error = stderr.decode(
+                errors="replace"
+            ).strip()
+
+            raise RuntimeError(
+                f"mkvextract failed: {error}"
+            )
+
+        self.chapter_file.write_text(
+            stdout.decode(
+                errors="replace"
+            ),
+            encoding="utf-8",
+        )
+
+    # -----------------------------------------------------------------------
+    # Parse chapters
+    # -----------------------------------------------------------------------
+
+    def parse_chapters(self) -> list[tuple[int, str]]:
+        """
+        Parse mkvextract's chapter output.
+
+        Expected format:
+
+            CHAPTER01=00:00:00.000
+            CHAPTER01NAME=...
+            CHAPTER02=00:22:15.000
+            ...
+        """
+
+        if not self.chapter_file:
+            return []
+
+        chapters: list[tuple[int, str]] = []
+
+        for line in self.chapter_file.read_text(
+            encoding="utf-8"
+        ).splitlines():
+
+            line = line.strip()
+
+            # We only care about timestamp lines.
+            if not line.startswith("CHAPTER"):
+                continue
+
+            if "NAME" in line:
+                continue
+
+            if "=" not in line:
+                continue
+
+            left, timestamp = line.split(
+                "=",
+                1,
+            )
+
+            # "CHAPTER01" -> 1
+            number_text = left[7:]
+
+            try:
+                chap_num = int(number_text)
+            except ValueError:
+                continue
+
+            chapters.append(
+                (
+                    chap_num,
+                    timestamp.strip(),
+                )
+            )
+
+        return chapters
+
+    # -----------------------------------------------------------------------
+    # Video duration
+    # -----------------------------------------------------------------------
+
+    async def get_video_duration(self) -> float:
+        """
+        Get the total video duration using ffprobe.
+        """
+
+        if not self.video_path:
+            return 0.0
+
+        process = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(self.video_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            error = stderr.decode(
+                errors="replace"
+            ).strip()
+
+            raise RuntimeError(
+                f"ffprobe failed: {error}"
+            )
+
+        try:
+            return float(
+                stdout.decode().strip()
+            )
+        except ValueError:
+            raise RuntimeError(
+                "Unable to determine video duration."
+            )
+
+    # -----------------------------------------------------------------------
+    # Timestamp conversion
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def timestamp_to_seconds(timestamp: str) -> float:
+        """
+        Convert HH:MM:SS.mmm into seconds.
+        """
+
+        hours, minutes, seconds = timestamp.split(":")
+
+        return (
+            float(hours) * 3600
+            + float(minutes) * 60
+            + float(seconds)
+        )
+
+    # -----------------------------------------------------------------------
+    # Thumbnail generation
+    # -----------------------------------------------------------------------
+
+    async def generate_thumbnails(self) -> None:
+        """
+        Generate one thumbnail for each chapter.
+
+        The thumbnail is taken from the midpoint between the current
+        chapter and the next chapter.
+
+        For the final chapter, the midpoint is calculated using the
+        actual video duration obtained from ffprobe.
+        """
+
+        if not self.video_path or not self.thumb_dir:
+            return
+
+        total = len(self.chapters)
+
+        for index, (chap_num, start_time) in enumerate(
+            self.chapters
+        ):
+            start_sec = self.timestamp_to_seconds(
+                start_time
+            )
+
+            # Determine where this chapter ends.
+            if index + 1 < total:
+                end_time = self.chapters[index + 1][1]
+
+                end_sec = self.timestamp_to_seconds(
+                    end_time
+                )
+
+            else:
+                # The last chapter ends at the end of the video.
+                end_sec = self.video_duration
+
+            # Protect against malformed chapter data.
+            if end_sec < start_sec:
+                end_sec = start_sec
+
+            # Pick the midpoint of the chapter.
+            midpoint = start_sec + (
+                (end_sec - start_sec) / 2
+            )
+
+            output_file = (
+                self.thumb_dir
+                / f"Chapter_{chap_num:02}.jpg"
+            )
+
+            # Don't regenerate thumbnails that already exist.
+            if not output_file.exists():
+                process = await asyncio.create_subprocess_exec(
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    str(midpoint),
+                    "-i",
+                    str(self.video_path),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=640:-2",
+                    "-q:v",
+                    "2",
+                    str(output_file),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+
+                await process.wait()
+
+            self.update_status(
+                f"Generating thumbnails: "
+                f"{index + 1}/{total}"
+            )
+
+    # -----------------------------------------------------------------------
+    # Populate chapter grid
+    # -----------------------------------------------------------------------
+
+    def populate_chapters(self) -> None:
+        """
+        Create the ChapterThumbnail widgets and add them to the grid.
+        """
+
+        if not self.thumb_dir:
+            return
+
+        grid = self.query_one(
+            "#chapter-grid",
+            Grid,
+        )
+
+        # Remove any old widgets.
+        grid.remove_children()
+
+        for chap_num, timestamp in self.chapters:
+
+            thumb_path = (
+                self.thumb_dir
+                / f"Chapter_{chap_num:02}.jpg"
+            )
+
+            grid.mount(
+                ChapterThumbnail(
+                    chap_num,
+                    timestamp,
+                    thumb_path,
+                )
+            )
+
+        self.update_split_button()
+
+    # -----------------------------------------------------------------------
+    # Selection changes
+    # -----------------------------------------------------------------------
+
+    def on_click(
+        self,
+        event,
+    ) -> None:
+        """
+        Recalculate the Split button state after a chapter is clicked.
+
+        ChapterThumbnail handles its own selection state. This handler
+        simply checks whether at least one chapter is selected.
+        """
+
+        if isinstance(
+            event.widget,
+            ChapterThumbnail,
+        ):
+            self.update_split_button()
+
+    def update_split_button(self) -> None:
+        """
+        Update the Split and Preview buttons.
+
+        Split is enabled when at least one chapter is selected
+        as a split point.
+
+        Preview is enabled when a chapter has been clicked.
+        """
+
+        if self.is_splitting:
+            return
+
+        selected_chapters = [
+            chapter
+            for chapter in self.query(ChapterThumbnail)
+            if chapter.selected
+        ]
+
+        # Split requires at least one selected split point.
+        self.query_one(
+            "#split-button",
+            Button,
+        ).disabled = not selected_chapters
+
+        # Preview requires a chapter to have been clicked.
+        self.query_one(
+            "#preview-button",
+            Button,
+        ).disabled = self.preview_chapter_num is None
+
+    # -----------------------------------------------------------------------
+    # Preview chapter with MPV
+    # -----------------------------------------------------------------------
+   
+    def preview_chapter(self) -> None:
+        """
+        Open the most recently clicked chapter in mpv.
+        """
+
+        if not self.video_path:
+            return
+
+        if self.preview_chapter_num is None:
+            self.update_status(
+                "Select a chapter to preview."
+            )
+            return
+
+        # Find the chapter widget matching the preview target.
+        chapter = next(
+            (
+                chapter
+                for chapter in self.query(ChapterThumbnail)
+                if chapter.chap_num == self.preview_chapter_num
+            ),
+            None,
+        )
+
+        if chapter is None:
+            self.update_status(
+                "Preview chapter not found."
+            )
+            return
+
+        try:
+            start_seconds = self.timestamp_to_seconds(
+                chapter.timestamp
+            )
+
+            subprocess.Popen(
+                [
+                    "mpv",
+                    f"--start={start_seconds}",
+                    str(self.video_path),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            self.update_status(
+                f"Previewing Chapter {chapter.chap_num} "
+                f"at {chapter.timestamp}"
+            )
+
+        except FileNotFoundError:
+            self.update_status(
+                "mpv was not found. Install it with: sudo pacman -S mpv"
+            )
+
+        except Exception as exc:
+            self.update_status(
+                f"Unable to launch mpv: {exc}"
+            )
+   
+    # -----------------------------------------------------------------------
+    # Split button
+    # -----------------------------------------------------------------------
+
+    def on_button_pressed(
+        self,
+        event: Button.Pressed,
+    ) -> None:
+        """
+        Handle buttons in the bottom bar.
+        """
+
+        if event.button.id == "split-button":
+            self.split_mkv()
+
+        elif event.button.id == "preview-button":
+            self.preview_chapter()
+
+        elif event.button.id == "select-file-button":
+            self.open_file()
+
+    # -----------------------------------------------------------------------
+    # Split MKV
+    # -----------------------------------------------------------------------
+
+    @work(exclusive=True)
+    async def split_mkv(self) -> None:
+        """
+        Split the MKV using the selected chapter numbers.
+
+        Output files are created next to the source MKV:
+
+            video-001.mkv
+            video-002.mkv
+            video-003.mkv
+            ...
+        """
+
+        if not self.video_path:
+            return
+
+        if self.is_splitting:
+            return
+
+        selected_chapters = [
+            str(chapter.chap_num)
+            for chapter in self.query(
+                ChapterThumbnail
+            )
+            if chapter.selected
+        ]
+
+        if not selected_chapters:
+            self.update_status(
+                "No chapters selected."
+            )
+            return
+
+        self.is_splitting = True
+
+        split_button = self.query_one(
+            "#split-button",
+            Button,
+        )
+
+        split_button.disabled = True
+        split_button.label = "Splitting..."
+
+        # Output alongside the source video.
+        output_file = (
+            self.video_path.parent
+            / f"{self.video_path.stem}-%03d.mkv"
+        )
+
+        command = [
+            "mkvmerge",
+            "-o",
+            str(output_file),
+            "--split",
+            f"chapters:{','.join(selected_chapters)}",
+            str(self.video_path),
+        ]
+
+        self.update_status(
+            "Splitting MKV..."
+        )
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+
+            # mkvmerge doesn't provide a particularly convenient
+            # machine-readable progress stream here, but reading its
+            # output gives us useful status information and prevents
+            # the process pipe from filling up.
+            while True:
+                line = await process.stdout.readline()
+
+                if not line:
+                    break
+
+                text = line.decode(
+                    errors="replace"
+                ).strip()
+
+                if text:
+                    self.update_status(
+                        text
+                    )
+
+            return_code = await process.wait()
+
+            if return_code == 0:
+                self.update_status(
+                    f"Split complete: {output_file.parent}"
+                )
+
+            else:
+                self.update_status(
+                    f"mkvmerge failed with exit code "
+                    f"{return_code}"
+                )
+
+        except Exception as exc:
+            self.update_status(
+                f"Split failed: {exc}"
+            )
+
+        finally:
+            self.is_splitting = False
+
+            split_button.label = "Split MKV"
+
+            self.update_split_button()
+
+    # -----------------------------------------------------------------------
+    # Status helper
+    # -----------------------------------------------------------------------
+
+    def update_status(
+        self,
+        message: str,
+    ) -> None:
+        """
+        Update the status label.
+
+        Textual workers can update widgets directly, but this helper
+        keeps the code cleaner.
+        """
+
+        try:
+            self.query_one(
+                "#status",
+                Label,
+            ).update(message)
+
+        except Exception:
+            # The UI may not have mounted yet.
+            pass
+
+    # -----------------------------------------------------------------------
+    # Keyboard actions
+    # -----------------------------------------------------------------------
+
+    def action_split(self) -> None:
+        """
+        Handle the S keyboard shortcut.
+        """
+
+        if not self.is_splitting:
+            self.split_mkv()
+            
+    def action_preview(self) -> None:
+        """
+        Handle the P keyboard shortcut.
+        """
+
+        if not self.is_splitting:
+            self.preview_chapter()
+            
+
+    def action_open_file(self) -> None:
+        """
+        Handle the O keyboard shortcut.
+        """
+
+        if not self.is_splitting:
+            self.open_file()
+
+    # -----------------------------------------------------------------------
+    # Cleanup
+    # -----------------------------------------------------------------------
+
+    def on_unmount(self) -> None:
+        """
+        Remove the temporary thumbnail directory when the application exits.
+        """
+
+        if self.temp_dir and self.temp_dir.exists():
+            shutil.rmtree(
+                self.temp_dir,
+                ignore_errors=True,
+            )
+
+
+# ---------------------------------------------------------------------------
 # Entry point
-# -------------------------------
-if __name__ == "__main__":
-    app = QApplication(sys.argv)
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """
+    Application entry point.
+
+    A video can optionally be supplied as the first command-line argument.
+    """
+
+    video_path = None
+
     if len(sys.argv) > 1:
         video_path = sys.argv[1]
-    else:
-        video_path, _ = QFileDialog.getOpenFileName(None, "Select MKV Video", "", "MKV Files (*.mkv)")
-    if not video_path:
-        sys.exit(0)
-    splitter = MKVSplitter(video_path)
-    splitter.show()
-    sys.exit(app.exec())
+
+    app = MKVSplitterApp(
+        video_path=video_path
+    )
+
+    app.run()
+
+
+if __name__ == "__main__":
+    main()

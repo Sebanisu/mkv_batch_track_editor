@@ -1,6 +1,6 @@
 # MKV Episode Splitter
 
-A simple PySide6 GUI for splitting multi-episode MKV files into separate video files based on their chapter markers.
+A terminal-based Textual application for splitting multi-episode MKV files into separate video files based on their chapter markers.
 
 This is useful for Blu-ray or other releases where multiple episodes are stored in a single large MKV with each episode represented as a chapter.
 
@@ -8,16 +8,19 @@ I used AI to help make this.
 
 ## Features
 
-- Opens an MKV file through a file picker or command-line argument.
-- Reads chapter information using `mkvextract`.
-- Generates a thumbnail for each chapter using `ffmpeg`.
-- Displays chapters in a scrollable GUI.
-- Click a chapter thumbnail to select a split point.
-- Selected split points are highlighted in red.
-- Chapter 1 cannot be selected as a split point.
-- Splits the video using `mkvmerge`.
-- Output files are created alongside the original MKV.
-- Output files use the original filename with a numbered suffix.
+* Opens an MKV file through a Textual file picker or command-line argument.
+* Remembers the previously opened MKV and automatically reopens it on the next launch.
+* Reads chapter information using `mkvextract`.
+* Generates a thumbnail for each chapter using `ffmpeg`.
+* Displays chapter thumbnails in a scrollable terminal interface.
+* Click a chapter thumbnail to select a split point.
+* Selected split points are highlighted in red.
+* Chapter 1 cannot be selected as a split point.
+* Selects the most recently clicked chapter as the preview target.
+* Opens the selected chapter timestamp in `mpv` for preview.
+* Splits the video using `mkvmerge`.
+* Output files are created alongside the original MKV.
+* Output files use the original filename with a numbered suffix.
 
 For example:
 
@@ -32,28 +35,43 @@ My Show-003.mkv
 
 This application is intended for Linux and currently uses:
 
-- Python 3
-- PySide6
-- MKVToolNix
-  - `mkvextract`
-  - `mkvmerge`
-- FFmpeg
+* Python 3
+* Textual
+* textual-image
+* textual-fspicker
+* MPV
+* MKVToolNix
+
+  * `mkvextract`
+  * `mkvmerge`
+* FFmpeg
+
+  * `ffmpeg`
+  * `ffprobe`
 
 ### Arch Linux
 
-Install the required packages with:
+The required packages can be installed with:
 
 ```bash
-sudo pacman -S python ffmpeg mkvtoolnix
+sudo pacman -S python ffmpeg mkvtoolnix mpv
 ```
 
-Install PySide6 with:
+The Python Textual packages can be installed through the Arch User Repository:
 
 ```bash
-sudo pacman -S python-pyside6
+paru -S python-textual python-textual-image python-textual-fspicker
 ```
 
-If `python-pyside6` is not available in your configured repositories, install PySide6 through another Python package source appropriate for your system.
+Verify that the required commands are available:
+
+```bash
+which ffmpeg
+which ffprobe
+which mkvextract
+which mkvmerge
+which mpv
+```
 
 ## Running
 
@@ -63,7 +81,7 @@ From the project directory:
 python mkv_episode_splitter.py
 ```
 
-The application will open a file picker if no MKV is supplied.
+If no previously opened MKV is available, the application will open a file picker.
 
 You can also provide an MKV directly:
 
@@ -71,24 +89,38 @@ You can also provide an MKV directly:
 python mkv_episode_splitter.py "/path/to/video.mkv"
 ```
 
+A command-line file takes priority over the previously opened file.
+
+The last selected file is stored in:
+
+```text
+~/.config/mkv_episode_splitter/last_file.conf
+```
+
 ## Using the Splitter
 
 1. Open the application.
-2. Select an MKV file.
+2. Select an MKV file if one is not already remembered.
 3. The application reads the chapter markers.
 4. Thumbnails are generated for the chapters.
 5. Click the chapters where a new episode should begin.
-6. Selected chapters are highlighted in red.
-7. Click **Split MKV**.
-8. The resulting MKV files are written to the same directory as the source file.
+6. Selected split points are highlighted in red.
+7. Click a chapter to make it the current preview target.
+8. Click **Preview** to open that chapter in MPV.
+9. Click **Split MKV** to split the video.
+10. The resulting MKV files are written to the same directory as the source file.
 
-Chapter 1 is automatically ignored because it represents the beginning of the original video.
+Chapter 1 is automatically ignored as a split point because it represents the beginning of the original video. It can still be used as the MPV preview target.
+
+Multiple chapters can be selected as split points at the same time.
+
+The most recently clicked chapter is used when **Preview** is pressed.
 
 ## Desktop Launcher
 
-The application can also be launched from the Linux application menu using a `.desktop` file.
+The application can be launched from the Linux application menu using a `.desktop` file.
 
-Example:
+For example:
 
 ```ini
 [Desktop Entry]
@@ -96,22 +128,27 @@ Version=1.0
 Type=Application
 Name=MKV Episode Splitter
 Comment=Split multi-episode MKV files into individual episodes
-Exec=python /path/to/mkv_episode_splitter/mkv_episode_splitter.py
-Path=/path/to/videos
+Exec=kitty -- python /home/sebanisu/dev/mkv_episode_splitter/mkv_episode_splitter.py
+Path=/mnt/media/pool/Videos
 Terminal=false
 Categories=AudioVideo;Video;
 Icon=video-x-generic
 StartupNotify=true
 ```
 
+The project is currently located at:
+
 ```text
 ~/dev/mkv_episode_splitter/
 ```
+
+The application runs inside Kitty because the interface is a terminal-based Textual application.
 
 ## Project Structure
 
 ```text
 mkv_episode_splitter/
+
 ├── LICENSE
 ├── README.md
 └── mkv_episode_splitter.py
@@ -124,10 +161,15 @@ The application uses the MKV's chapter metadata to determine potential episode b
 For each chapter:
 
 1. `mkvextract` extracts the chapter timestamps.
-2. The application calculates a midpoint between the current chapter and the next chapter.
-3. `ffmpeg` extracts a single frame at that midpoint for use as a thumbnail.
-4. The user selects the desired chapter boundaries.
-5. `mkvmerge` splits the original MKV at the selected chapter numbers.
+2. `ffprobe` determines the total video duration.
+3. The application calculates a midpoint between the current chapter and the next chapter.
+4. For the final chapter, the midpoint is calculated using the end of the video.
+5. `ffmpeg` extracts a single frame at that midpoint for use as a thumbnail.
+6. The user selects the desired chapter boundaries.
+7. The user can preview a chapter by opening its timestamp in MPV.
+8. `mkvmerge` splits the original MKV at the selected chapter numbers.
+
+The thumbnails are generated at a width of 640 pixels while preserving the source aspect ratio.
 
 The original source file is not modified.
 
