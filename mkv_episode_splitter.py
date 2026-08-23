@@ -1630,22 +1630,29 @@ class MKVSplitterApp(App[None]):
 
     def find_split_files(self) -> list[Path]:
         """
-        Find temporary MKV files created by mkvmerge.
+        Find the temporary MKV files created by the current split operation.
 
-        Uses literal string matching instead of glob so filenames containing
-        '[' and ']' are handled correctly.
+        The exact output template used by mkvmerge is stored in
+        self.split_output_pattern. We use its parent directory and the
+        filename prefix rather than reconstructing the filename from
+        self.video_path.
         """
 
-        if not self.video_path:
+        if not hasattr(self, "split_output_pattern"):
             return []
 
-        prefix = (
-            f".{self.video_path.stem}.split-"
-        )
+        output_pattern = self.split_output_pattern
+
+        # The template looks like:
+        #
+        #   .My Video [12345678].split-%03d.mkv
+        #
+        # We only need the literal portion before %03d.
+        prefix = output_pattern.name.split("%03d", 1)[0]
 
         return sorted(
             path
-            for path in self.video_path.parent.iterdir()
+            for path in output_pattern.parent.iterdir()
             if (
                 path.is_file()
                 and path.name.startswith(prefix)
