@@ -24,10 +24,12 @@ will be displayed.
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 from textual import work
@@ -393,6 +395,99 @@ class MKVSplitterApp(App[None]):
 
         # Whether the selected subtitle should be forced.
         self.force_subtitles = False
+
+    def calculate_crc32(self, path: Path) -> str:
+        """
+        Calculate the CRC32 of a file.
+
+        Returns the CRC32 as an eight-character uppercase hexadecimal string.
+        """
+
+        crc = 0
+
+        with path.open("rb") as file:
+            while chunk := file.read(1024 * 1024):
+                crc = zlib.crc32(chunk, crc)
+
+        return f"{crc & 0xFFFFFFFF:08X}"
+
+    def rename_split_files(
+            self,
+            output_files: list[Path],
+        ) -> list[Path]:
+            """
+            Rename split files so the CRC32 hash matches the new file.
+
+            The source filename is expected to have an existing CRC32 at
+            the end of the filename, for example:
+
+                My Show_t00 [D6E74213].mkv
+
+            Split files are renamed to:
+
+                My Show_t00-001 [NEWCRC32].mkv
+                My Show_t00-002 [NEWCRC32].mkv
+                My Show_t00-003 [NEWCRC32].mkv
+            """
+
+            if not self.video_path:
+                return []
+
+            # Remove the existing CRC32 from the source filename.
+            #
+            # Example:
+            #   "My Show_t00 [D6E74213]"
+            #
+            # becomes:
+            #   "My Show_t00"
+            base_name = re.sub(
+                r"\s*\[[0-9A-Fa-f]{8}\]$",
+                "",
+                self.video_path.stem,
+            )
+
+            renamed_files: list[Path] = []
+
+            for output_file in sorted(output_files):
+                # Extract the numeric split number from:
+                #
+                #   My Show_t00-001.mkv
+                #
+                match = re.search(
+                    r"-(\d{3})$",
+                    output_file.stem,
+                )
+
+                if not match:
+                    self.update_status(
+                        f"Unable to determine split number: {output_file.name}"
+                    )
+                    continue
+
+                split_number = int(match.group(1))
+
+                self.update_status(
+                    f"Calculating CRC32: {output_file.name}"
+                )
+
+                # CRC calculation can take a while for large MKVs, so run it
+                # outside the Textual event loop.
+                crc32 = self.calculate_crc32(output_file)
+
+                final_file = (
+                    output_file.parent
+                    / f"{base_name}-{split_number:03d} [{crc32}].mkv"
+                )
+
+                # Avoid accidentally overwriting an existing file.
+                if final_file.exists():
+                    final_file.unlink()
+
+                output_file.rename(final_file)
+
+                renamed_files.append(final_file)
+
+            return renamed_files
 
     def build_track_order(self) -> str | None:
         """
@@ -1533,17 +1628,43 @@ class MKVSplitterApp(App[None]):
     # Split MKV
     # -----------------------------------------------------------------------
 
+    def find_split_files(self) -> list[Path]:
+        """
+        Find temporary MKV files created by mkvmerge.
+
+        Uses literal string matching instead of glob so filenames containing
+        '[' and ']' are handled correctly.
+        """
+
+        if not self.video_path:
+            return []
+
+        prefix = (
+            f".{self.video_path.stem}.split-"
+        )
+
+        return sorted(
+            path
+            for path in self.video_path.parent.iterdir()
+            if (
+                path.is_file()
+                and path.name.startswith(prefix)
+                and path.suffix.lower() == ".mkv"
+            )
+        )
+
     @work(exclusive=True)
     async def split_mkv(self) -> None:
         """
         Split the MKV using the selected chapter numbers.
 
-        Output files are created next to the source MKV:
+        Temporary output files are created next to the source MKV.
+        After splitting, each file is renamed using the original filename,
+        split number, and a newly calculated CRC32:
 
-            video-001.mkv
-            video-002.mkv
-            video-003.mkv
-            ...
+            video-001 [A1B2C3D4].mkv
+            video-002 [E5F67890].mkv
+            video-003 [12345678].mkv
         """
 
         if not self.video_path:
@@ -1576,16 +1697,18 @@ class MKVSplitterApp(App[None]):
         split_button.disabled = True
         split_button.label = "Splitting..."
 
-        # Output alongside the source video.
-        output_file = (
+        # Use a temporary output name while mkvmerge is running.
+        # The files are renamed after the split and their CRC32 values
+        # are calculated.
+        self.split_output_pattern = (
             self.video_path.parent
-            / f"{self.video_path.stem}-%03d.mkv"
+            / f".{self.video_path.stem}.split-%03d.mkv"
         )
 
         command = [
             "mkvmerge",
             "-o",
-            str(output_file),
+            str(self.split_output_pattern),
         ]
 
         # Apply the requested track ordering.
@@ -1712,10 +1835,31 @@ class MKVSplitterApp(App[None]):
             return_code = await process.wait()
 
             if return_code == 0:
-                self.update_status(
-                    f"Split complete: {output_file.parent}"
-                )
+                output_files = self.find_split_files()
 
+                if not output_files:
+                    self.update_status(
+                        "Split completed, but no output files were found."
+                    )
+                else:
+                    self.update_status(
+                        f"Split complete - calculating CRC32 for "
+                        f"{len(output_files)} files..."
+                    )
+
+                    renamed_files = await asyncio.to_thread(
+                        self.rename_split_files,
+                        output_files,
+                    )
+
+                    if renamed_files:
+                        self.update_status(
+                            f"Split complete: {len(renamed_files)} files created."
+                        )
+                    else:
+                        self.update_status(
+                            "Split completed, but output files could not be renamed."
+                        )
             else:
                 self.update_status(
                     f"mkvmerge failed with exit code "
