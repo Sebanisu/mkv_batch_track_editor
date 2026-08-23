@@ -21,6 +21,16 @@ I used AI to help make this.
 * Splits the video using `mkvmerge`.
 * Output files are created alongside the original MKV.
 * Output files use the original filename with a numbered suffix.
+* Lists available audio and subtitle tracks from the MKV.
+* Optionally changes the audio track used by the output files.
+* Optionally changes the subtitle track used by the output files.
+* Selected audio tracks are moved to the first audio position and made the default audio track.
+* Other audio tracks have their default flag cleared when changing the audio track.
+* Selected subtitle tracks are moved to the first subtitle position and made the default subtitle track.
+* Other subtitle tracks have their default flag cleared when changing the subtitle track.
+* Optionally marks the selected subtitle track as forced.
+* Other subtitle tracks have their forced flag cleared when changing the subtitle track.
+* MPV preview uses the selected audio and subtitle tracks.
 
 For example:
 
@@ -115,6 +125,55 @@ Chapter 1 is automatically ignored as a split point because it represents the be
 Multiple chapters can be selected as split points at the same time.
 
 The most recently clicked chapter is used when **Preview** is pressed.
+
+## Audio and Subtitle Tracks
+
+The application can optionally modify the audio and subtitle tracks when
+creating the split files.
+
+### Audio
+
+Enable **Change audio track** and select the desired audio track.
+
+When enabled:
+
+- The selected audio track is moved to the first audio position.
+- The selected audio track is made the default audio track.
+- Other audio tracks retain their original order relative to each other.
+- Other audio tracks have their default flag cleared.
+
+This allows the resulting files to automatically use the selected audio track
+when opened in a media player.
+
+### Subtitles
+
+Enable **Change subtitle track** and select the desired subtitle track.
+
+When enabled:
+
+- The selected subtitle track is moved to the first subtitle position.
+- The selected subtitle track is made the default subtitle track.
+- Other subtitle tracks retain their original order relative to each other.
+- Other subtitle tracks have their default flag cleared.
+
+The **Force selected subtitle** option can additionally mark the selected
+subtitle track as forced.
+
+When enabled:
+
+- The selected subtitle receives the forced-display flag.
+- Other subtitle tracks have their forced-display flag cleared.
+
+### Preview
+
+The **Preview** button opens the selected chapter in MPV.
+
+If audio or subtitle track changes are enabled, MPV uses the selected tracks
+for the preview.
+
+The forced-subtitle setting affects the resulting MKV file rather than
+restricting MPV to displaying only already-forced subtitle events during
+preview.
 
 ## Desktop Launcher
 

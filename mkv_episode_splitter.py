@@ -23,6 +23,7 @@ will be displayed.
 """
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -34,9 +35,11 @@ from textual.app import App, ComposeResult
 from textual.containers import Vertical, VerticalScroll, Grid, Container
 from textual.widgets import (
     Button,
+    Checkbox,
     Footer,
     Header,
     Label,
+    Select,
     Static,
 )
 
@@ -55,6 +58,53 @@ class ChapterSelected(Message):
     def __init__(self, chap_num: int) -> None:
         super().__init__()
         self.chap_num = chap_num
+
+class TrackInfo:
+    """
+    Information about an MKV audio or subtitle track.
+    """
+
+    def __init__(
+        self,
+        track_id: int,
+        track_type: str,
+        language: str,
+        name: str,
+        codec: str,
+        mpv_track_id: int,
+    ) -> None:
+        self.track_id = track_id
+        self.track_type = track_type
+        self.language = language
+        self.name = name
+        self.codec = codec
+
+        # MPV numbers audio/subtitle tracks independently starting at 1.
+        self.mpv_track_id = mpv_track_id
+
+    def display_name(self) -> str:
+        """
+        Create the text shown in the track selector.
+        """
+
+        parts = []
+
+        if self.language:
+            parts.append(self.language)
+
+        if self.name:
+            parts.append(self.name)
+
+        if self.codec:
+            parts.append(self.codec)
+
+        if not parts:
+            return f"Track {self.track_id}"
+
+        return " - ".join(parts)
+
+    def __str__(self) -> str:
+        return self.display_name()
 
 # ---------------------------------------------------------------------------
 # Chapter thumbnail widget
@@ -149,17 +199,19 @@ class ChapterThumbnail(Static):
             self.add_class("disabled")
 
     def on_click(self) -> None:
+        # Every chapter can be the preview target.
+        self.post_message(
+            ChapterSelected(self.chap_num)
+        )
+
+        # Chapter 1 cannot be selected as a split point.
         if self.chap_num == 1:
             return
 
         self.selected = not self.selected
-        self.set_class(self.selected, "selected")
-
-
-        # Tell the main application that this is the chapter
-        # the user most recently clicked.
-        self.post_message(
-            ChapterSelected(self.chap_num)
+        self.set_class(
+            self.selected,
+            "selected",
         )
 
 # ---------------------------------------------------------------------------
@@ -243,6 +295,41 @@ class MKVSplitterApp(App[None]):
     Button {
         min-width: 15;
     }
+ 
+    #track-controls {
+        height: auto;
+        width: 100%;
+        layout: horizontal;
+        padding: 0 2;
+        margin: 0 1 1 1;
+        border: solid $panel;
+    }
+
+    #audio-controls {
+        width: 1fr;
+        height: auto;
+        padding: 1;
+    }
+
+    #subtitle-controls {
+        width: 1fr;
+        height: auto;
+        padding: 1;
+    }
+
+    #audio-select {
+        width: 100%;
+        margin-top: 1;
+    }
+
+    #subtitle-select {
+        width: 100%;
+        margin-top: 1;
+    }
+
+    #force-subtitles {
+        margin-top: 1;
+    }
     """
 
     BINDINGS = [
@@ -250,6 +337,7 @@ class MKVSplitterApp(App[None]):
         ("s", "split", "Split"),
         ("p", "preview", "Preview"),
         ("o", "open_file", "Open MKV"),
+        ("f", "open_folder", "Open Folder"),
     ]
 
     def __init__(self, video_path: str | Path | None = None) -> None:
@@ -280,6 +368,116 @@ class MKVSplitterApp(App[None]):
 
         self.preview_chapter_num: int | None = None
 
+        # -----------------------------------------------------------------------
+        # Track selection
+        # -----------------------------------------------------------------------
+        self.all_tracks: list[int] = []
+
+        # All audio tracks found in the MKV.
+        self.audio_tracks: list[TrackInfo] = []
+
+        # All subtitle tracks found in the MKV.
+        self.subtitle_tracks: list[TrackInfo] = []
+
+        # Track selected for audio replacement.
+        self.selected_audio_track: TrackInfo | None = None
+
+        # Track selected for subtitle replacement.
+        self.selected_subtitle_track: TrackInfo | None = None
+
+        # Whether the user wants to change the audio track.
+        self.change_audio = False
+
+        # Whether the user wants to change the subtitle track.
+        self.change_subtitles = False
+
+        # Whether the selected subtitle should be forced.
+        self.force_subtitles = False
+
+    def build_track_order(self) -> str | None:
+        """
+        Build the mkvmerge --track-order argument.
+
+        Preserve the original order of every track, while moving the
+        selected audio track to the beginning of the audio tracks and
+        the selected subtitle track to the beginning of the subtitle
+        tracks.
+        """
+
+        if not self.all_tracks:
+            return None
+
+        # Start with the complete original track order.
+        track_order = self.all_tracks.copy()
+
+        # Move the selected audio track to the first audio position.
+        if (
+            self.change_audio
+            and self.selected_audio_track
+        ):
+            selected_id = self.selected_audio_track.track_id
+
+            # Remove the selected audio track from its current position.
+            track_order.remove(selected_id)
+
+            # Find the first remaining audio track.
+            first_audio_index = None
+
+            for index, track_id in enumerate(track_order):
+                if any(
+                    track.track_id == track_id
+                    for track in self.audio_tracks
+                ):
+                    first_audio_index = index
+                    break
+
+            if first_audio_index is None:
+                # No other audio track exists.
+                # Put the selected track back at the end.
+                track_order.append(selected_id)
+            else:
+                track_order.insert(
+                    first_audio_index,
+                    selected_id,
+                )
+
+        # Move the selected subtitle track to the first subtitle position.
+        if (
+            self.change_subtitles
+            and self.selected_subtitle_track
+        ):
+            selected_id = self.selected_subtitle_track.track_id
+
+            # Remove the selected subtitle track from its current position.
+            track_order.remove(selected_id)
+
+            # Find the first remaining subtitle track.
+            first_subtitle_index = None
+
+            for index, track_id in enumerate(track_order):
+                if any(
+                    track.track_id == track_id
+                    for track in self.subtitle_tracks
+                ):
+                    first_subtitle_index = index
+                    break
+
+            if first_subtitle_index is None:
+                # No other subtitle track exists.
+                track_order.append(selected_id)
+            else:
+                track_order.insert(
+                    first_subtitle_index,
+                    selected_id,
+                )
+
+        # mkvmerge uses source-id:track-id.
+        return ",".join(
+            f"0:{track_id}"
+            for track_id in track_order
+        )
+
+
     def on_chapter_selected(
         self,
         message: ChapterSelected,
@@ -292,6 +490,238 @@ class MKVSplitterApp(App[None]):
 
         # Update the buttons.
         self.update_split_button()
+
+    async def get_tracks(self) -> None:
+        """
+        Read audio and subtitle tracks from the MKV using mkvmerge -J.
+        """
+
+        if not self.video_path:
+            return
+
+        process = await asyncio.create_subprocess_exec(
+            "mkvmerge",
+            "-J",
+            str(self.video_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            error = stderr.decode(
+                errors="replace"
+            ).strip()
+
+            raise RuntimeError(
+                f"mkvmerge track inspection failed: {error}"
+            )
+
+        try:
+            data = json.loads(
+                stdout.decode(
+                    errors="replace"
+                )
+            )
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Unable to parse mkvmerge JSON: {exc}"
+            )
+        
+        self.all_tracks.clear()
+        self.audio_tracks.clear()
+        self.subtitle_tracks.clear()
+        
+        audio_mpv_id = 0
+        subtitle_mpv_id = 0
+
+        for track in data.get("tracks", []):
+
+            track_id = track.get("id")
+
+            if track_id is None:
+                continue
+
+            self.all_tracks.append(track_id)
+
+            track_type = track.get("type")
+
+            if track_type not in ("audio", "subtitles"):
+                continue
+
+            properties = track.get("properties", {})
+
+            language = (
+                properties.get("language")
+                or ""
+            )
+
+            name = (
+                properties.get("track_name")
+                or ""
+            )
+
+            codec = (
+                track.get("codec")
+                or ""
+            )
+
+
+            if track_type == "audio":
+                audio_mpv_id += 1
+                mpv_track_id = audio_mpv_id
+
+            elif track_type == "subtitles":
+                subtitle_mpv_id += 1
+                mpv_track_id = subtitle_mpv_id
+
+            
+            info = TrackInfo(
+                track_id=track_id,
+                track_type=track_type,
+                language=language,
+                name=name,
+                codec=codec,
+                mpv_track_id=mpv_track_id,
+            )
+
+            if track_type == "audio":
+                self.audio_tracks.append(info)
+
+            elif track_type == "subtitles":
+                self.subtitle_tracks.append(info)
+
+        # Populate the UI.
+        self.populate_track_controls()
+
+    def populate_track_controls(self) -> None:
+        """
+        Populate the audio and subtitle dropdowns.
+        """
+
+        audio_select = self.query_one(
+            "#audio-select",
+            Select,
+        )
+
+        subtitle_select = self.query_one(
+            "#subtitle-select",
+            Select,
+        )
+
+        # Build Select options.
+        audio_options = [
+            (
+                track.display_name(),
+                track.track_id,
+            )
+            for track in self.audio_tracks
+        ]
+
+        subtitle_options = [
+            (
+                track.display_name(),
+                track.track_id,
+            )
+            for track in self.subtitle_tracks
+        ]
+
+        audio_select.set_options(audio_options)
+        subtitle_select.set_options(subtitle_options)
+
+        # Default to the first track of each type.
+        if self.audio_tracks:
+            self.selected_audio_track = self.audio_tracks[0]
+
+        if self.subtitle_tracks:
+            self.selected_subtitle_track = self.subtitle_tracks[0]
+
+        self.update_track_controls()
+    
+    def update_track_controls(self) -> None:
+        """
+        Enable or disable track selectors based on the user's toggles.
+        """
+
+        audio_select = self.query_one(
+            "#audio-select",
+            Select,
+        )
+
+        subtitle_select = self.query_one(
+            "#subtitle-select",
+            Select,
+        )
+
+        force_subtitles = self.query_one(
+            "#force-subtitles",
+            Checkbox,
+        )
+
+        audio_select.disabled = (
+            not self.change_audio
+            or not self.audio_tracks
+        )
+
+        subtitle_select.disabled = (
+            not self.change_subtitles
+            or not self.subtitle_tracks
+        )
+
+        force_subtitles.disabled = (
+            not self.change_subtitles
+            or not self.subtitle_tracks
+        )
+
+    def on_checkbox_changed(
+        self,
+        event: Checkbox.Changed,
+    ) -> None:
+        """
+        Handle the audio/subtitle configuration toggles.
+        """
+
+        if event.checkbox.id == "change-audio":
+            self.change_audio = event.value
+            self.update_track_controls()
+
+        elif event.checkbox.id == "change-subtitles":
+            self.change_subtitles = event.value
+            self.update_track_controls()
+
+        elif event.checkbox.id == "force-subtitles":
+            self.force_subtitles = event.value
+    def on_select_changed(
+        self,
+        event: Select.Changed,
+    ) -> None:
+        """
+        Remember the selected audio or subtitle track.
+        """
+
+        if event.value is Select.BLANK:
+            return
+
+        if event.select.id == "audio-select":
+            self.selected_audio_track = next(
+                (
+                    track
+                    for track in self.audio_tracks
+                    if track.track_id == event.value
+                ),
+                None,
+            )
+
+        elif event.select.id == "subtitle-select":
+            self.selected_subtitle_track = next(
+                (
+                    track
+                    for track in self.subtitle_tracks
+                    if track.track_id == event.value
+                ),
+                None,
+            )
     # -----------------------------------------------------------------------
     # UI
     # -----------------------------------------------------------------------
@@ -312,6 +742,48 @@ class MKVSplitterApp(App[None]):
             "No video selected",
             id="video-name",
         )
+        # -------------------------------------------------------------------
+        # Track controls
+        # -------------------------------------------------------------------
+
+        with Container(id="track-controls"):
+
+            # Audio controls
+            with Vertical(id="audio-controls"):
+                yield Checkbox(
+                    "Change audio track",
+                    id="change-audio",
+                    value=False,
+                )
+
+                yield Select(
+                    [],
+                    prompt="Select audio track",
+                    id="audio-select",
+                    disabled=True,
+                )
+
+            # Subtitle controls
+            with Vertical(id="subtitle-controls"):
+                yield Checkbox(
+                    "Change subtitle track",
+                    id="change-subtitles",
+                    value=False,
+                )
+
+                yield Select(
+                    [],
+                    prompt="Select subtitle track",
+                    id="subtitle-select",
+                    disabled=True,
+                )
+
+                yield Checkbox(
+                    "Force selected subtitle",
+                    id="force-subtitles",
+                    value=False,
+                    disabled=True,
+                )
 
         # Scrollable chapter area.
         with VerticalScroll(id="chapters"):
@@ -555,6 +1027,13 @@ class MKVSplitterApp(App[None]):
                     "No chapters found."
                 )
                 return
+
+            self.update_status(
+                "Reading audio and subtitle tracks..."
+            )
+
+            await self.get_tracks()
+
 
             self.update_status(
                 "Reading video duration..."
@@ -918,6 +1397,9 @@ class MKVSplitterApp(App[None]):
     def preview_chapter(self) -> None:
         """
         Open the most recently clicked chapter in mpv.
+
+        If audio/subtitle track changes are enabled, preview using the
+        selected tracks.
         """
 
         if not self.video_path:
@@ -950,12 +1432,63 @@ class MKVSplitterApp(App[None]):
                 chapter.timestamp
             )
 
+            mpv_command = [
+                "mpv",
+                f"--start={start_seconds}",
+            ]
+
+            # ---------------------------------------------------------------
+            # Audio track
+            # ---------------------------------------------------------------
+            #
+            # MPV uses --aid for selecting an audio track.
+            #
+            if (
+                self.change_audio
+                and self.selected_audio_track
+            ):
+                mpv_command.append(
+                    f"--aid={self.selected_audio_track.mpv_track_id}"
+                )
+
+            # ---------------------------------------------------------------
+            # Subtitle track
+            # ---------------------------------------------------------------
+            #
+            # MPV uses --sid for selecting a subtitle track.
+            #
+            if (
+                self.change_subtitles
+                and self.selected_subtitle_track
+            ):
+                mpv_command.append(
+                    f"--sid={self.selected_subtitle_track.mpv_track_id}"
+                )
+
+            # ---------------------------------------------------------------
+            # Forced subtitle events
+            # ---------------------------------------------------------------
+            #
+            # This tells MPV to display only the forced events from the
+            # selected subtitle stream.
+            #
+            # if (
+            #     self.change_subtitles
+            #     and self.selected_subtitle_track
+            #     and self.force_subtitles
+            # ):
+            #     mpv_command.append(
+            #         "--sub-forced-events-only=yes"
+            #     )
+
+            # Add the video last.
+            mpv_command.append(
+                str(self.video_path)
+            )
+
+            # Launch MPV independently of Textual.
             subprocess.Popen(
-                [
-                    "mpv",
-                    f"--start={start_seconds}",
-                    str(self.video_path),
-                ],
+                mpv_command,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -974,7 +1507,7 @@ class MKVSplitterApp(App[None]):
             self.update_status(
                 f"Unable to launch mpv: {exc}"
             )
-   
+
     # -----------------------------------------------------------------------
     # Split button
     # -----------------------------------------------------------------------
@@ -1053,10 +1586,98 @@ class MKVSplitterApp(App[None]):
             "mkvmerge",
             "-o",
             str(output_file),
+        ]
+
+        # Apply the requested track ordering.
+        track_order = self.build_track_order()
+
+        if track_order:
+            command.extend([
+                "--track-order",
+                track_order,
+            ])
+
+        # Force the selected subtitle when requested.
+        if (
+            self.change_subtitles
+            and self.selected_subtitle_track
+            and self.force_subtitles
+        ):
+            command.extend([
+                "--forced-display-flag",
+                f"{self.selected_subtitle_track.track_id}:1",
+            ])
+
+        # -------------------------------------------------------------------
+        # Set default audio track
+        # -------------------------------------------------------------------
+        #
+        # Moving a track to the first audio position does not necessarily
+        # make it the player's default. Explicitly set the selected track
+        # as default and clear the default flag from the other audio tracks.
+        #
+        if (
+            self.change_audio
+            and self.selected_audio_track
+        ):
+            selected_id = self.selected_audio_track.track_id
+
+            for track in self.audio_tracks:
+                command.extend([
+                    "--default-track-flag",
+                    f"{track.track_id}:{1 if track.track_id == selected_id else 0}",
+                ])
+
+
+        # -------------------------------------------------------------------
+        # Set default subtitle track
+        # -------------------------------------------------------------------
+        #
+        # Do the same for subtitles when subtitle track changing is enabled.
+        #
+        if (
+            self.change_subtitles
+            and self.selected_subtitle_track
+        ):
+            selected_id = self.selected_subtitle_track.track_id
+
+            for track in self.subtitle_tracks:
+                command.extend([
+                    "--default-track-flag",
+                    f"{track.track_id}:{1 if track.track_id == selected_id else 0}",
+                ])
+
+
+        # -------------------------------------------------------------------
+        # Clear forced flags from other subtitle tracks
+        # -------------------------------------------------------------------
+        #
+        # If we're explicitly controlling the subtitle track, make sure an
+        # old forced flag on another subtitle doesn't interfere with playback.
+        #
+        if (
+            self.change_subtitles
+            and self.selected_subtitle_track
+        ):
+            selected_id = self.selected_subtitle_track.track_id
+
+            for track in self.subtitle_tracks:
+                if track.track_id == selected_id:
+                    # The selected track was already handled above if the
+                    # Force checkbox is enabled.
+                    continue
+
+                command.extend([
+                    "--forced-display-flag",
+                    f"{track.track_id}:0",
+                ])
+
+        # Chapter splitting.
+        command.extend([
             "--split",
             f"chapters:{','.join(selected_chapters)}",
             str(self.video_path),
-        ]
+        ])
 
         self.update_status(
             "Splitting MKV..."
@@ -1166,6 +1787,44 @@ class MKVSplitterApp(App[None]):
 
         if not self.is_splitting:
             self.open_file()
+    
+    def action_open_folder(self) -> None:
+        """
+        Open the folder containing the current MKV in the default
+        graphical file manager.
+        """
+
+        if not self.video_path:
+            self.update_status(
+                "No video selected."
+            )
+            return
+
+        folder = self.video_path.parent
+
+        try:
+            subprocess.Popen(
+                [
+                    "xdg-open",
+                    str(folder),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            self.update_status(
+                f"Opened folder: {folder}"
+            )
+
+        except FileNotFoundError:
+            self.update_status(
+                "xdg-open was not found."
+            )
+
+        except Exception as exc:
+            self.update_status(
+                f"Unable to open folder: {exc}"
+            )
 
     # -----------------------------------------------------------------------
     # Cleanup
