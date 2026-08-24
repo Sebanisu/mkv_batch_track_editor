@@ -3,6 +3,6 @@
 
 # Keep these files
 !.gitignore
-!mkv_episode_splitter.py
+!mkv_batch_track_editor.py
 !README.md
 !LICENSE
