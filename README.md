@@ -6,6 +6,9 @@ This is useful for Blu-ray or other releases where multiple episodes are stored 
 
 I used AI to help make this.
 
+<img width="947" height="1028" alt="image" src="https://github.com/user-attachments/assets/d8aaf83b-4c45-4931-ae75-22f316b98d04" />
+
+
 ## Features
 
 * Opens an MKV file through a Textual file picker or command-line argument.
