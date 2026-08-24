@@ -46,6 +46,7 @@ from textual.widgets import (
 )
 
 from textual_image.widget import AutoImage
+from textual_image.renderable import Image
 from textual.message import Message
 from textual_fspicker import FileOpen
 
@@ -111,6 +112,7 @@ class TrackInfo:
 # ---------------------------------------------------------------------------
 # Chapter thumbnail widget
 # ---------------------------------------------------------------------------
+THUMBNAIL_HEIGHT = 4
 
 class ChapterThumbnail(Static):
     """
@@ -171,12 +173,23 @@ class ChapterThumbnail(Static):
         chap_num: int,
         timestamp: str,
         image_path: Path,
+        video_width: int,
+        video_height: int,
     ) -> None:
         super().__init__()
 
         self.chap_num = chap_num
         self.timestamp = timestamp
         self.image_path = image_path
+
+        if self.image_path.exists():
+            self.tooltip = Image(self.image_path)
+            
+        self.thumbnail_height = THUMBNAIL_HEIGHT
+        self.thumbnail_width = int(
+            self.thumbnail_height * video_width / video_height
+        )*3
+
         self.selected = False
 
     def compose(self) -> ComposeResult:
@@ -197,6 +210,7 @@ class ChapterThumbnail(Static):
         )
 
     def on_mount(self) -> None:
+        self.styles.width = self.thumbnail_width
         if self.chap_num == 1:
             self.add_class("disabled")
 
@@ -402,6 +416,9 @@ class MKVSplitterApp(App[None]):
 
         # Whether the selected subtitle should be forced.
         self.force_subtitles = False
+
+        self.video_width: int = 0
+        self.video_height: int = 0
 
     def calculate_crc32(self, path: Path) -> str:
         """
@@ -1142,6 +1159,7 @@ class MKVSplitterApp(App[None]):
             )
 
             self.video_duration = await self.get_video_duration()
+            self.video_width, self.video_height = await self.get_video_dimensions()
 
             self.update_status(
                 f"Generating thumbnails: 0/{len(self.chapters)}"
@@ -1259,6 +1277,44 @@ class MKVSplitterApp(App[None]):
             )
 
         return chapters
+
+    async def get_video_dimensions(self) -> tuple[int, int]:
+        """
+        Get the video width and height using ffprobe.
+        """
+        if not self.video_path:
+            return 0, 0
+
+        process = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "csv=p=0:s=x",
+            str(self.video_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        stdout, stderr = await process.communicate()
+
+        if process.returncode != 0:
+            error = stderr.decode(errors="replace").strip()
+            raise RuntimeError(
+                f"ffprobe failed to determine video dimensions: {error}"
+            )
+
+        try:
+            width, height = stdout.decode().strip().split("x")
+            return int(width), int(height)
+        except (ValueError, AttributeError):
+            raise RuntimeError(
+                "Unable to determine video dimensions."
+            )
 
     # -----------------------------------------------------------------------
     # Video duration
@@ -1435,6 +1491,8 @@ class MKVSplitterApp(App[None]):
                     chap_num,
                     timestamp,
                     thumb_path,
+                    self.video_width,
+                    self.video_height
                 )
             )
 
