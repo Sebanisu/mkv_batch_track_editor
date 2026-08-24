@@ -240,9 +240,12 @@ class MKVSplitterApp(App[None]):
     }
 
     #video-name {
-        height: 1;
-        padding: 0 2;
+        width: 100%;
+        height: auto;
+        min-height: 1;
+        padding: 0 2 1 2;
         color: $text-muted;
+        text-wrap: wrap;
     }
 
     #chapters {
@@ -296,6 +299,10 @@ class MKVSplitterApp(App[None]):
 
     Button {
         min-width: 15;
+    }
+    /* Make tooltips a bit wider and allow wrapping */
+    Tooltip {
+        max-width: 80;
     }
  
     #track-controls {
@@ -1632,33 +1639,97 @@ class MKVSplitterApp(App[None]):
         """
         Find the temporary MKV files created by the current split operation.
 
-        The exact output template used by mkvmerge is stored in
-        self.split_output_pattern. We use its parent directory and the
-        filename prefix rather than reconstructing the filename from
-        self.video_path.
+        Temporary files look like:
+            .<original_stem>.split-001.mkv
+            .<original_stem>.split-002.mkv
+            ...
         """
-
-        if not hasattr(self, "split_output_pattern"):
+        if not self.video_path:
             return []
 
-        output_pattern = self.split_output_pattern
+        # Build the expected prefix directly from the source file.
+        prefix = f".{self.video_path.stem}.split-".lower()
 
-        # The template looks like:
-        #
-        #   .My Video [12345678].split-%03d.mkv
-        #
-        # We only need the literal portion before %03d.
-        prefix = output_pattern.name.split("%03d", 1)[0]
+        parent = self.video_path.parent
 
-        return sorted(
-            path
-            for path in output_pattern.parent.iterdir()
+        matches = []
+        for path in parent.iterdir():
+            name = path.name
+            name_lower = name.lower()
+
             if (
                 path.is_file()
-                and path.name.startswith(prefix)
-                and path.suffix.lower() == ".mkv"
-            )
+                and name_lower.startswith(prefix)
+                and name_lower.endswith(".mkv")
+                and len(name) == len(prefix) + 7   # "001.mkv" is exactly 7 chars
+            ):
+                # Extra safety: make sure the three characters after the prefix
+                # are digits.
+                number_part = name[len(prefix):len(prefix)+3]
+                if number_part.isdigit():
+                    matches.append(path)
+
+        return sorted(matches)
+
+    @work(exclusive=True)
+    async def split_mkv_skip_split(self) -> None:
+        """
+        TEMPORARY: skip the real split and just rename existing temp files.
+        """
+        if not self.video_path:
+            return
+
+        if self.is_splitting:
+            return
+
+        self.is_splitting = True
+
+        split_button = self.query_one("#split-button", Button)
+        split_button.disabled = True
+        split_button.label = "Renaming..."
+
+        # Still set the pattern so find_split_files works
+        # (even though we won't actually call mkvmerge)
+        self.split_output_pattern = (
+            self.video_path.parent
+            / f".{self.video_path.stem}.split-%03d.mkv"
         )
+
+        self.update_status("Looking for existing split files...")
+
+        try:
+            output_files = self.find_split_files()
+
+            if not output_files:
+                self.update_status(
+                    "No temporary split files found."
+                )
+            else:
+                self.update_status(
+                    f"Found {len(output_files)} files - calculating CRC32..."
+                )
+
+                renamed_files = await asyncio.to_thread(
+                    self.rename_split_files,
+                    output_files,
+                )
+
+                if renamed_files:
+                    self.update_status(
+                        f"Rename complete: {len(renamed_files)} files created."
+                    )
+                else:
+                    self.update_status(
+                        "Files found but could not be renamed."
+                    )
+
+        except Exception as exc:
+            self.update_status(f"Rename failed: {exc}")
+
+        finally:
+            self.is_splitting = False
+            split_button.label = "Split MKV"
+            self.update_split_button()
 
     @work(exclusive=True)
     async def split_mkv(self) -> None:
@@ -1889,26 +1960,19 @@ class MKVSplitterApp(App[None]):
     # Status helper
     # -----------------------------------------------------------------------
 
-    def update_status(
-        self,
-        message: str,
-    ) -> None:
+    def update_status(self, message: str) -> None:
         """
-        Update the status label.
-
-        Textual workers can update widgets directly, but this helper
-        keeps the code cleaner.
+        Update the status label and its tooltip.
         """
-
         try:
-            self.query_one(
-                "#status",
-                Label,
-            ).update(message)
-
+            status = self.query_one("#status", Label)
+            status.update(message)
+            # Show the full message as a wrapping tooltip
+            status.tooltip = message
         except Exception:
             # The UI may not have mounted yet.
             pass
+
 
     # -----------------------------------------------------------------------
     # Keyboard actions
